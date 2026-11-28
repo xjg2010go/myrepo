@@ -16,6 +16,12 @@ server {
         return 200 "ok\n";
     }
 
+    # Fault injection for rollback tests.
+    location = /boom {
+        default_type text/plain;
+        return 500 "boom from ${version}\n";
+    }
+
     location / {
         default_type text/plain;
         add_header X-App-Version ${version} always;

@@ -131,6 +131,8 @@ resource "aws_lb_target_group_attachment" "web" {
   port             = 80
 }
 
+# Initial state only: v1 takes all traffic. After creation the rollout state
+# machine owns the weights, so OpenTofu must not revert them.
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.this.arn
   port              = 80
@@ -142,22 +144,18 @@ resource "aws_lb_listener" "http" {
     forward {
       target_group {
         arn    = aws_lb_target_group.web["v1"].arn
-        weight = var.v1_weight
-      }
-
-      dynamic "target_group" {
-        for_each = var.v2_enabled ? [1] : []
-        content {
-          arn    = aws_lb_target_group.web["v2"].arn
-          weight = var.v2_weight
-        }
+        weight = 100
       }
 
       stickiness {
-        enabled  = var.stickiness_enabled
+        enabled  = true
         duration = var.stickiness_duration
       }
     }
+  }
+
+  lifecycle {
+    ignore_changes = [default_action]
   }
 }
 

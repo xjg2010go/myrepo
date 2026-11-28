@@ -29,8 +29,9 @@ resource "aws_cloudwatch_metric_alarm" "tg_5xx" {
 #   pauseSeconds  observation time per step (default 300, never below min_pause_seconds)
 #
 # Each step: pick instances from the stable TG -> deregister -> drain -> upgrade via
-# SSM -> register in the canary TG -> wait healthy -> set weights to the instance
-# ratio -> poll the canary alarm every alarm_poll_seconds for pauseSeconds.
+# SSM -> register in the canary TG -> wait healthy -> count healthy instances in both
+# TGs and set weights to that live ratio -> poll the canary alarm every
+# alarm_poll_seconds for pauseSeconds.
 # Any failure rolls back.
 
 locals {
@@ -42,8 +43,11 @@ locals {
   }
 
   # Expressions shared by several states.
-  live_targets = "$states.result.TargetHealthDescriptions[TargetHealth.State != 'draining']"
-  canary_pct   = "$round(100 * $k / ${var.fleet_size})"
+  live_targets    = "$states.result.TargetHealthDescriptions[TargetHealth.State != 'draining']"
+  healthy_targets = "$states.result.TargetHealthDescriptions[TargetHealth.State = 'healthy']"
+  # Weight follows the live healthy ratio, not the configured fleet size, so a
+  # broken or removed instance does not skew the split.
+  canary_pct = "$round(100 * $canaryHealthy / ($stableHealthy + $canaryHealthy))"
 
   rollout_definition = {
     Comment       = "Move instances between ALB target groups step by step, alarm-gated, with automatic rollback"
@@ -95,9 +99,10 @@ locals {
               Type      = "Task"
               Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
               Arguments = { TargetGroupArn = "{% $stableTg %}" }
+              # Healthy instances first: moving a broken one cannot carry traffic.
               Assign = {
                 k         = "{% $states.input %}"
-                stableIds = "{% $append([], ${local.live_targets}.Target.Id) %}"
+                stableIds = "{% $append($append([], ${local.healthy_targets}.Target.Id), $append([], ${local.live_targets}[TargetHealth.State != 'healthy'].Target.Id)) %}"
               }
               Next = "DescribeCanary"
             }
@@ -117,7 +122,7 @@ locals {
                 Condition = "{% $count($toMove) > 0 %}"
                 Next      = "Deregister"
               }]
-              Default = "SetWeight"
+              Default = "CountStable"
             }
             Deregister = {
               Type     = "Task"
@@ -198,7 +203,7 @@ locals {
             HealthDone = {
               Type = "Choice"
               Choices = [
-                { Condition = "{% $states.input.healthy >= $k %}", Next = "SetWeight" },
+                { Condition = "{% $states.input.healthy >= $k %}", Next = "CountStable" },
                 { Condition = "{% $attempts >= 30 %}", Next = "TargetsUnhealthy" },
               ]
               Default = "HealthWait"
@@ -207,6 +212,33 @@ locals {
               Type  = "Fail"
               Error = "TargetsUnhealthy"
               Cause = "Canary targets did not become healthy in time"
+            }
+            CountStable = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+              Arguments = { TargetGroupArn = "{% $stableTg %}" }
+              Assign    = { stableHealthy = "{% $count($append([], ${local.healthy_targets})) %}" }
+              Next      = "CountCanary"
+            }
+            CountCanary = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+              Arguments = { TargetGroupArn = "{% $canaryTg %}" }
+              Assign    = { canaryHealthy = "{% $count($append([], ${local.healthy_targets})) %}" }
+              Next      = "AnyHealthy"
+            }
+            AnyHealthy = {
+              Type = "Choice"
+              Choices = [{
+                Condition = "{% $stableHealthy + $canaryHealthy > 0 %}"
+                Next      = "SetWeight"
+              }]
+              Default = "NoHealthyTargets"
+            }
+            NoHealthyTargets = {
+              Type  = "Fail"
+              Error = "NoHealthyTargets"
+              Cause = "No healthy instance in either target group"
             }
             SetWeight = {
               Type     = "Task"

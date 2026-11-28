@@ -18,26 +18,16 @@ variable "instance_type" {
   default = "t3.micro"
 }
 
-# Traffic split. Weights are relative (0-999).
-variable "v1_weight" {
-  type    = number
-  default = 90
+variable "github_repo" {
+  description = "owner/name of the repo whose main branch may start rollouts"
+  type        = string
+  default     = "xjg2010go/myrepo"
 }
 
-variable "v2_weight" {
-  type    = number
-  default = 10
-}
-
-# false removes TG-v2 from the forward action entirely (hard rollback).
-variable "v2_enabled" {
-  type    = bool
-  default = true
-}
-
-variable "stickiness_enabled" {
-  type    = bool
-  default = true
+variable "canary_5xx_threshold" {
+  description = "Target 5xx count per minute on the canary TG that aborts a rollout"
+  type        = number
+  default     = 5
 }
 
 variable "stickiness_duration" {

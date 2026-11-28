@@ -1,0 +1,50 @@
+name: rollout
+
+on:
+  push:
+    branches: [main]
+    paths: [rollout.json]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: rollout
+  cancel-in-progress: false
+
+jobs:
+  rollout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ROLLOUT_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Start rollout
+        id: start
+        run: |
+          arn=$(aws stepfunctions start-execution \
+            --state-machine-arn "${{ vars.ROLLOUT_STATE_MACHINE_ARN }}" \
+            --name "release-${GITHUB_SHA::12}" \
+            --input file://rollout.json \
+            --query executionArn --output text)
+          echo "execution_arn=$arn" >> "$GITHUB_OUTPUT"
+          echo "Started $arn"
+
+      - name: Wait for result
+        run: |
+          while true; do
+            status=$(aws stepfunctions describe-execution \
+              --execution-arn "${{ steps.start.outputs.execution_arn }}" \
+              --query status --output text)
+            echo "status=$status"
+            case "$status" in
+              RUNNING) sleep 30 ;;
+              SUCCEEDED) exit 0 ;;
+              *) exit 1 ;;
+            esac
+          done

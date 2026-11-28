@@ -3,5 +3,5 @@
   "appVersion": "v2",
   "stableVersion": "v1",
   "steps": [1, 2, 4],
-  "pauseSeconds": 120
+  "pauseSeconds": 300
 }

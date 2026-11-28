@@ -42,6 +42,18 @@ variable "canary_5xx_threshold" {
   default     = 5
 }
 
+variable "min_pause_seconds" {
+  description = "Floor for each step's observation time; must exceed ALB metric + alarm latency (~3 min observed)"
+  type        = number
+  default     = 180
+}
+
+variable "alarm_poll_seconds" {
+  description = "How often the canary alarm is checked during a step's observation time"
+  type        = number
+  default     = 20
+}
+
 variable "stickiness_duration" {
   description = "Target group stickiness duration in seconds (1-604800)"
   type        = number

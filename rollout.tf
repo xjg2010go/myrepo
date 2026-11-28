@@ -26,11 +26,12 @@ resource "aws_cloudwatch_metric_alarm" "tg_5xx" {
 #   appVersion    version to install on moved instances
 #   stableVersion version to restore on rollback
 #   steps         cumulative number of instances in the canary TG per step, e.g. [1, 2, 4]
-#   pauseSeconds  observation time per step (default 120)
+#   pauseSeconds  observation time per step (default 300, never below min_pause_seconds)
 #
 # Each step: pick instances from the stable TG -> deregister -> drain -> upgrade via
 # SSM -> register in the canary TG -> wait healthy -> set weights to the instance
-# ratio -> pause -> check the canary alarm. Any failure rolls back.
+# ratio -> poll the canary alarm every alarm_poll_seconds for pauseSeconds.
+# Any failure rolls back.
 
 locals {
   tg_arn = { for v in local.versions : v => aws_lb_target_group.web[v].arn }
@@ -77,7 +78,7 @@ locals {
           appVersion    = "{% $states.input.appVersion %}"
           stableVersion = "{% $states.input.stableVersion %}"
           alarmName     = "{% '${var.project}-' & $states.input.canary & '-5xx' %}"
-          pauseSeconds  = "{% $exists($states.input.pauseSeconds) ? $states.input.pauseSeconds : 120 %}"
+          pauseSeconds  = "{% $max([$exists($states.input.pauseSeconds) ? $states.input.pauseSeconds : 300, ${var.min_pause_seconds}]) %}"
         }
         Next = "Steps"
       }
@@ -223,11 +224,15 @@ locals {
                   }
                 }]
               }
-              Next = "Pause"
+              Assign = { watched = 0 }
+              Next   = "Watch"
             }
-            Pause = {
+            # Poll the alarm throughout the pause instead of once at the end:
+            # ALB metrics + alarm evaluation lag by minutes, so a single late
+            # check can miss errors that started early in the step.
+            Watch = {
               Type    = "Wait"
-              Seconds = "{% $pauseSeconds %}"
+              Seconds = var.alarm_poll_seconds
               Next    = "CheckAlarm"
             }
             CheckAlarm = {
@@ -237,16 +242,17 @@ locals {
                 AlarmNames = ["{% $alarmName %}"]
                 StateValue = "ALARM"
               }
+              Assign = { watched = "{% $watched + ${var.alarm_poll_seconds} %}" }
               Output = "{% { 'alarming': $count($states.result.MetricAlarms) } %}"
               Next   = "Healthy"
             }
             Healthy = {
               Type = "Choice"
-              Choices = [{
-                Condition = "{% $states.input.alarming > 0 %}"
-                Next      = "Unhealthy"
-              }]
-              Default = "StepDone"
+              Choices = [
+                { Condition = "{% $states.input.alarming > 0 %}", Next = "Unhealthy" },
+                { Condition = "{% $watched >= $pauseSeconds %}", Next = "StepDone" },
+              ]
+              Default = "Watch"
             }
             Unhealthy = {
               Type  = "Fail"

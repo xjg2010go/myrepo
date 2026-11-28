@@ -20,6 +20,18 @@ resource "aws_cloudwatch_metric_alarm" "tg_5xx" {
 }
 
 # --- Rollout state machine ---
+#
+# Input:
+#   canary        TG slot that receives the new version ("v1" or "v2")
+#   appVersion    version to install on moved instances
+#   stableVersion version to restore on rollback
+#   steps         cumulative number of instances in the canary TG per step, e.g. [1, 2, 4]
+#   pauseSeconds  observation time per step (default 300, never below min_pause_seconds)
+#
+# Each step: pick instances from the stable TG -> deregister -> drain -> upgrade via
+# SSM -> register in the canary TG -> wait healthy -> set weights to the instance
+# ratio -> poll the canary alarm every alarm_poll_seconds for pauseSeconds.
+# Any failure rolls back.
 
 locals {
   tg_arn = { for v in local.versions : v => aws_lb_target_group.web[v].arn }
@@ -29,43 +41,173 @@ locals {
     DurationSeconds = var.stickiness_duration
   }
 
+  # Expressions shared by several states.
+  live_targets = "$states.result.TargetHealthDescriptions[TargetHealth.State != 'draining']"
+  canary_pct   = "$round(100 * $k / ${var.fleet_size})"
+
   rollout_definition = {
-    Comment       = "Progressive ALB weight shift with alarm-gated steps and automatic rollback"
+    Comment       = "Move instances between ALB target groups step by step, alarm-gated, with automatic rollback"
     QueryLanguage = "JSONata"
     StartAt       = "ValidateInput"
     States = {
       ValidateInput = {
         Type = "Choice"
         Choices = [{
-          Condition = "{% $states.input.canary in ['v1', 'v2'] and $count($states.input.steps) > 0 %}"
-          Next      = "Init"
+          Condition = join(" and ", [
+            "{% $states.input.canary in ['v1', 'v2']",
+            "$exists($states.input.appVersion)",
+            "$exists($states.input.stableVersion)",
+            "$count($states.input.steps) > 0",
+            "$max($states.input.steps) <= ${var.fleet_size} %}",
+          ])
+          Next = "Init"
         }]
         Default = "InvalidInput"
       }
       InvalidInput = {
         Type  = "Fail"
         Error = "InvalidInput"
-        Cause = "canary must be v1 or v2 and steps must be non-empty"
+        Cause = "need canary (v1|v2), appVersion, stableVersion and non-empty steps <= fleet size"
       }
       Init = {
         Type = "Pass"
         Assign = {
-          canary       = "{% $states.input.canary %}"
-          canaryTg     = "{% $states.input.canary = 'v1' ? '${local.tg_arn["v1"]}' : '${local.tg_arn["v2"]}' %}"
-          stableTg     = "{% $states.input.canary = 'v1' ? '${local.tg_arn["v2"]}' : '${local.tg_arn["v1"]}' %}"
-          alarmName    = "{% '${var.project}-' & $states.input.canary & '-5xx' %}"
-          pauseSeconds = "{% $exists($states.input.pauseSeconds) ? $states.input.pauseSeconds : 120 %}"
+          canary        = "{% $states.input.canary %}"
+          canaryTg      = "{% $states.input.canary = 'v1' ? '${local.tg_arn["v1"]}' : '${local.tg_arn["v2"]}' %}"
+          stableTg      = "{% $states.input.canary = 'v1' ? '${local.tg_arn["v2"]}' : '${local.tg_arn["v1"]}' %}"
+          appVersion    = "{% $states.input.appVersion %}"
+          stableVersion = "{% $states.input.stableVersion %}"
+          alarmName     = "{% '${var.project}-' & $states.input.canary & '-5xx' %}"
+          pauseSeconds  = "{% $max([$exists($states.input.pauseSeconds) ? $states.input.pauseSeconds : 300, ${var.min_pause_seconds}]) %}"
         }
         Next = "Steps"
       }
+
       Steps = {
         Type           = "Map"
         Items          = "{% $states.input.steps %}"
         MaxConcurrency = 1
         ItemProcessor = {
           ProcessorConfig = { Mode = "INLINE" }
-          StartAt         = "SetWeight"
+          StartAt         = "DescribeStable"
           States = {
+            DescribeStable = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+              Arguments = { TargetGroupArn = "{% $stableTg %}" }
+              Assign = {
+                k         = "{% $states.input %}"
+                stableIds = "{% $append([], ${local.live_targets}.Target.Id) %}"
+              }
+              Next = "DescribeCanary"
+            }
+            # toMove = enough stable instances to bring the canary TG up to k.
+            DescribeCanary = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+              Arguments = { TargetGroupArn = "{% $canaryTg %}" }
+              Assign = {
+                toMove = "{% ($n := $k - $count($append([], ${local.live_targets})); $append([], $filter($stableIds, function($v, $i) { $i < $n }))) %}"
+              }
+              Next = "AnyToMove"
+            }
+            AnyToMove = {
+              Type = "Choice"
+              Choices = [{
+                Condition = "{% $count($toMove) > 0 %}"
+                Next      = "Deregister"
+              }]
+              Default = "SetWeight"
+            }
+            Deregister = {
+              Type     = "Task"
+              Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:deregisterTargets"
+              Arguments = {
+                TargetGroupArn = "{% $stableTg %}"
+                Targets        = "{% $append([], $map($toMove, function($i) { { 'Id': $i, 'Port': 80 } })) %}"
+              }
+              Next = "Drain"
+            }
+            Drain = {
+              Type    = "Wait"
+              Seconds = 15
+              Next    = "Upgrade"
+            }
+            Upgrade = {
+              Type     = "Task"
+              Resource = "arn:aws:states:::aws-sdk:ssm:sendCommand"
+              Arguments = {
+                DocumentName   = "AWS-RunShellScript"
+                InstanceIds    = "{% $toMove %}"
+                TimeoutSeconds = 120
+                Parameters = {
+                  commands = ["{% '/usr/local/bin/set-version.sh ' & $appVersion %}"]
+                }
+              }
+              Assign = { commandId = "{% $states.result.Command.CommandId %}" }
+              Next   = "UpgradeWait"
+            }
+            UpgradeWait = {
+              Type    = "Wait"
+              Seconds = 5
+              Next    = "UpgradeStatus"
+            }
+            UpgradeStatus = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:ssm:listCommands"
+              Arguments = { CommandId = "{% $commandId %}" }
+              Output    = "{% { 'status': $states.result.Commands[0].Status } %}"
+              Next      = "UpgradeDone"
+            }
+            UpgradeDone = {
+              Type = "Choice"
+              Choices = [
+                { Condition = "{% $states.input.status = 'Success' %}", Next = "Register" },
+                { Condition = "{% $states.input.status in ['Pending', 'InProgress', 'Delayed'] %}", Next = "UpgradeWait" },
+              ]
+              Default = "UpgradeFailed"
+            }
+            UpgradeFailed = {
+              Type  = "Fail"
+              Error = "UpgradeFailed"
+              Cause = "SSM command did not succeed on all instances"
+            }
+            Register = {
+              Type     = "Task"
+              Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:registerTargets"
+              Arguments = {
+                TargetGroupArn = "{% $canaryTg %}"
+                Targets        = "{% $append([], $map($toMove, function($i) { { 'Id': $i, 'Port': 80 } })) %}"
+              }
+              Assign = { attempts = 0 }
+              Next   = "HealthWait"
+            }
+            HealthWait = {
+              Type    = "Wait"
+              Seconds = 10
+              Next    = "HealthCheck"
+            }
+            HealthCheck = {
+              Type      = "Task"
+              Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+              Arguments = { TargetGroupArn = "{% $canaryTg %}" }
+              Assign    = { attempts = "{% $attempts + 1 %}" }
+              Output    = "{% { 'healthy': $count($append([], $states.result.TargetHealthDescriptions[TargetHealth.State = 'healthy'])) } %}"
+              Next      = "HealthDone"
+            }
+            HealthDone = {
+              Type = "Choice"
+              Choices = [
+                { Condition = "{% $states.input.healthy >= $k %}", Next = "SetWeight" },
+                { Condition = "{% $attempts >= 30 %}", Next = "TargetsUnhealthy" },
+              ]
+              Default = "HealthWait"
+            }
+            TargetsUnhealthy = {
+              Type  = "Fail"
+              Error = "TargetsUnhealthy"
+              Cause = "Canary targets did not become healthy in time"
+            }
             SetWeight = {
               Type     = "Task"
               Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:modifyListener"
@@ -75,18 +217,22 @@ locals {
                   Type = "forward"
                   ForwardConfig = {
                     TargetGroups = [
-                      { TargetGroupArn = "{% $stableTg %}", Weight = "{% 100 - $states.input %}" },
-                      { TargetGroupArn = "{% $canaryTg %}", Weight = "{% $states.input %}" },
+                      { TargetGroupArn = "{% $stableTg %}", Weight = "{% 100 - ${local.canary_pct} %}" },
+                      { TargetGroupArn = "{% $canaryTg %}", Weight = "{% ${local.canary_pct} %}" },
                     ]
                     TargetGroupStickinessConfig = local.stickiness
                   }
                 }]
               }
-              Next = "Pause"
+              Assign = { watched = 0 }
+              Next   = "Watch"
             }
-            Pause = {
+            # Poll the alarm throughout the pause instead of once at the end:
+            # ALB metrics + alarm evaluation lag by minutes, so a single late
+            # check can miss errors that started early in the step.
+            Watch = {
               Type    = "Wait"
-              Seconds = "{% $pauseSeconds %}"
+              Seconds = var.alarm_poll_seconds
               Next    = "CheckAlarm"
             }
             CheckAlarm = {
@@ -96,16 +242,17 @@ locals {
                 AlarmNames = ["{% $alarmName %}"]
                 StateValue = "ALARM"
               }
+              Assign = { watched = "{% $watched + ${var.alarm_poll_seconds} %}" }
               Output = "{% { 'alarming': $count($states.result.MetricAlarms) } %}"
               Next   = "Healthy"
             }
             Healthy = {
               Type = "Choice"
-              Choices = [{
-                Condition = "{% $states.input.alarming > 0 %}"
-                Next      = "Unhealthy"
-              }]
-              Default = "StepDone"
+              Choices = [
+                { Condition = "{% $states.input.alarming > 0 %}", Next = "Unhealthy" },
+                { Condition = "{% $watched >= $pauseSeconds %}", Next = "StepDone" },
+              ]
+              Default = "Watch"
             }
             Unhealthy = {
               Type  = "Fail"
@@ -115,12 +262,14 @@ locals {
             StepDone = { Type = "Succeed" }
           }
         }
-        Catch = [{ ErrorEquals = ["States.ALL"], Next = "Rollback" }]
+        Catch = [{ ErrorEquals = ["States.ALL"], Next = "RollbackTraffic" }]
         Next  = "Promoted"
       }
-      # Remove the canary TG from the action entirely, so users already
-      # stuck to it by the stickiness cookie also go back to stable.
-      Rollback = {
+
+      # --- Rollback: traffic first (seconds), then move the instances back ---
+
+      # Removing the canary TG from the action also sends cookie-stuck users to stable.
+      RollbackTraffic = {
         Type     = "Task"
         Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:modifyListener"
         Arguments = {
@@ -133,16 +282,93 @@ locals {
             }
           }]
         }
+        Next = "RbDescribe"
+      }
+      RbDescribe = {
+        Type      = "Task"
+        Resource  = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth"
+        Arguments = { TargetGroupArn = "{% $canaryTg %}" }
+        Assign    = { rbIds = "{% $append([], ${local.live_targets}.Target.Id) %}" }
+        Next      = "RbAny"
+      }
+      RbAny = {
+        Type = "Choice"
+        Choices = [{
+          Condition = "{% $count($rbIds) > 0 %}"
+          Next      = "RbDeregister"
+        }]
+        Default = "RolledBack"
+      }
+      RbDeregister = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:deregisterTargets"
+        Arguments = {
+          TargetGroupArn = "{% $canaryTg %}"
+          Targets        = "{% $append([], $map($rbIds, function($i) { { 'Id': $i, 'Port': 80 } })) %}"
+        }
+        Next = "RbDrain"
+      }
+      RbDrain = {
+        Type    = "Wait"
+        Seconds = 15
+        Next    = "RbDowngrade"
+      }
+      RbDowngrade = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::aws-sdk:ssm:sendCommand"
+        Arguments = {
+          DocumentName   = "AWS-RunShellScript"
+          InstanceIds    = "{% $rbIds %}"
+          TimeoutSeconds = 120
+          Parameters = {
+            commands = ["{% '/usr/local/bin/set-version.sh ' & $stableVersion %}"]
+          }
+        }
+        Assign = { rbCommandId = "{% $states.result.Command.CommandId %}" }
+        Next   = "RbWait"
+      }
+      RbWait = {
+        Type    = "Wait"
+        Seconds = 5
+        Next    = "RbStatus"
+      }
+      RbStatus = {
+        Type      = "Task"
+        Resource  = "arn:aws:states:::aws-sdk:ssm:listCommands"
+        Arguments = { CommandId = "{% $rbCommandId %}" }
+        Output    = "{% { 'status': $states.result.Commands[0].Status } %}"
+        Next      = "RbDone"
+      }
+      RbDone = {
+        Type = "Choice"
+        Choices = [
+          { Condition = "{% $states.input.status = 'Success' %}", Next = "RbRegister" },
+          { Condition = "{% $states.input.status in ['Pending', 'InProgress', 'Delayed'] %}", Next = "RbWait" },
+        ]
+        Default = "RollbackIncomplete"
+      }
+      RbRegister = {
+        Type     = "Task"
+        Resource = "arn:aws:states:::aws-sdk:elasticloadbalancingv2:registerTargets"
+        Arguments = {
+          TargetGroupArn = "{% $stableTg %}"
+          Targets        = "{% $append([], $map($rbIds, function($i) { { 'Id': $i, 'Port': 80 } })) %}"
+        }
         Next = "RolledBack"
+      }
+      RollbackIncomplete = {
+        Type  = "Fail"
+        Error = "RollbackIncomplete"
+        Cause = "Traffic is back on stable, but downgrading canary instances failed; fix them manually"
       }
       RolledBack = {
         Type  = "Fail"
         Error = "RolledBack"
-        Cause = "Canary failed health checks; traffic returned to stable"
+        Cause = "Canary failed; traffic and instances returned to stable"
       }
       Promoted = {
         Type   = "Succeed"
-        Output = "{% { 'stable': $canary } %}"
+        Output = "{% { 'stable': $canary, 'version': $appVersion } %}"
       }
     }
   }
@@ -189,11 +415,32 @@ data "aws_iam_policy_document" "sfn" {
   }
 
   statement {
-    actions   = ["cloudwatch:DescribeAlarms"]
+    actions = [
+      "elasticloadbalancing:RegisterTargets",
+      "elasticloadbalancing:DeregisterTargets",
+    ]
+    resources = values(local.tg_arn)
+  }
+
+  # Run the upgrade script only on this fleet, only via AWS-RunShellScript.
+  statement {
+    actions = ["ssm:SendCommand"]
+    resources = concat(
+      ["arn:aws:ssm:${var.region}::document/AWS-RunShellScript"],
+      [for i in aws_instance.web : i.arn],
+    )
+  }
+
+  # Describe/List APIs below do not support resource-level permissions.
+  statement {
+    actions = [
+      "elasticloadbalancing:DescribeTargetHealth",
+      "ssm:ListCommands",
+      "cloudwatch:DescribeAlarms",
+    ]
     resources = ["*"]
   }
 
-  # Log delivery APIs do not support resource-level permissions.
   statement {
     actions = [
       "logs:CreateLogDelivery",

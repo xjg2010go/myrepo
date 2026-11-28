@@ -7,7 +7,10 @@ data "aws_ssm_parameter" "al2023" {
 }
 
 locals {
+  # Target group "slots". Which app version runs in a slot is decided at rollout time.
   versions = toset(["v1", "v2"])
+
+  fleet = { for i in range(1, var.fleet_size + 1) : "web-${i}" => i }
 }
 
 # t3.micro is not offered in every AZ (e.g. us-east-1e), so pin to a and b.
@@ -68,19 +71,45 @@ resource "aws_vpc_security_group_egress_rule" "web_all" {
   ip_protocol       = "-1"
 }
 
-# --- nginx instances, one per version ---
+# --- Long-lived nginx fleet, upgraded in place via SSM Run Command ---
+
+data "aws_iam_policy_document" "ec2_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "web" {
+  name               = "${var.project}-web"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "web_ssm" {
+  role       = aws_iam_role.web.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "web" {
+  name = "${var.project}-web"
+  role = aws_iam_role.web.name
+}
 
 resource "aws_instance" "web" {
-  for_each = local.versions
+  for_each = local.fleet
 
   ami                         = data.aws_ssm_parameter.al2023.value
   instance_type               = var.instance_type
-  subnet_id                   = each.key == "v1" ? data.aws_subnet.a.id : data.aws_subnet.b.id
+  subnet_id                   = each.value % 2 == 1 ? data.aws_subnet.a.id : data.aws_subnet.b.id
   vpc_security_group_ids      = [aws_security_group.web.id]
+  iam_instance_profile        = aws_iam_instance_profile.web.name
   associate_public_ip_address = true
   user_data_replace_on_change = true
   user_data = templatefile("${path.module}/user_data.sh.tpl", {
-    version = each.key
+    initial_version = var.initial_version
   })
 
   metadata_options {
@@ -92,8 +121,7 @@ resource "aws_instance" "web" {
   }
 
   tags = {
-    Name    = "${var.project}-${each.key}"
-    Version = each.key
+    Name = "${var.project}-${each.key}"
   }
 }
 
@@ -123,12 +151,15 @@ resource "aws_lb_target_group" "web" {
   }
 }
 
-resource "aws_lb_target_group_attachment" "web" {
-  for_each = local.versions
+# Register the fleet into TG-v1 once. After that the rollout state machine moves
+# instances between target groups, so membership must not be managed here
+# (aws_lb_target_group_attachment would re-add moved instances on every apply).
+resource "terraform_data" "initial_targets" {
+  triggers_replace = [for k in sort(keys(aws_instance.web)) : aws_instance.web[k].id]
 
-  target_group_arn = aws_lb_target_group.web[each.key].arn
-  target_id        = aws_instance.web[each.key].id
-  port             = 80
+  provisioner "local-exec" {
+    command = "aws elbv2 register-targets --region ${var.region} --target-group-arn ${aws_lb_target_group.web["v1"].arn} --targets ${join(" ", [for k in sort(keys(aws_instance.web)) : "Id=${aws_instance.web[k].id},Port=80"])}"
+  }
 }
 
 # Initial state only: v1 takes all traffic. After creation the rollout state

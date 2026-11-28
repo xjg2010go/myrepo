@@ -1,5 +1,7 @@
 {
   "canary": "v2",
-  "steps": [10, 50, 100],
+  "appVersion": "v2",
+  "stableVersion": "v1",
+  "steps": [1, 2, 4],
   "pauseSeconds": 120
 }

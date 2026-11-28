@@ -18,6 +18,18 @@ variable "instance_type" {
   default = "t3.micro"
 }
 
+variable "fleet_size" {
+  description = "Number of long-lived nginx instances moved between TG-v1 and TG-v2"
+  type        = number
+  default     = 4
+}
+
+variable "initial_version" {
+  description = "App version installed on the fleet at first boot"
+  type        = string
+  default     = "v1"
+}
+
 variable "github_repo" {
   description = "owner/name of the repo whose main branch may start rollouts"
   type        = string
